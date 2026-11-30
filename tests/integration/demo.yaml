@@ -1,0 +1,32 @@
+# A do-nothing workload for the controller to scale, and an IPA resource that targets it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: demo-app}
+  template:
+    metadata:
+      labels: {app: demo-app}
+    spec:
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.9
+---
+apiVersion: autoscaling.example.com/v1
+kind: IntelligentPodAutoscaler
+metadata:
+  name: demo-ipa
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: demo-app
+  targetPerPod: 20
+  minReplicas: 1
+  maxReplicas: 6
+  cooldownSeconds: 40
+  # metric, lookbackSeconds, horizonSeconds, scaleStep, hysteresisBuffer: omitted on purpose,
+  # to prove the CRD defaults are applied.

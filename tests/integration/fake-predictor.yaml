@@ -1,0 +1,61 @@
+# Stand-in for the real predictor so the controller can be tested without Prometheus/Prophet.
+# GET /predict      -> {"prediction": <value>}
+# GET /set?v=<num>  -> change the value that /predict returns
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fake-predictor-script
+data:
+  server.py: |
+    import http.server, json, urllib.parse
+    state = {"v": 0.0}
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            u = urllib.parse.urlparse(self.path)
+            if u.path == "/predict":
+                body = json.dumps({"prediction": state["v"]})
+            elif u.path == "/set":
+                state["v"] = float(urllib.parse.parse_qs(u.query)["v"][0])
+                body = "ok"
+            else:
+                body = "ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body.encode())
+        def log_message(self, *a):
+            pass
+    http.server.HTTPServer(("0.0.0.0", 8000), H).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: predictor
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: predictor}
+  template:
+    metadata:
+      labels: {app: predictor}
+    spec:
+      terminationGracePeriodSeconds: 1   # python as PID 1 ignores SIGTERM; do not wait 30s on shutdown
+      containers:
+        - name: server
+          image: python:3.11-slim
+          command: ["python", "/app/server.py"]
+          volumeMounts:
+            - {name: script, mountPath: /app}
+      volumes:
+        - name: script
+          configMap: {name: fake-predictor-script}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: predictor
+spec:
+  selector: {app: predictor}
+  ports:
+    - port: 8000
+      targetPort: 8000
