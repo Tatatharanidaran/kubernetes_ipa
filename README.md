@@ -12,7 +12,7 @@ The repository is optimized for Minikube-based local platform development, with 
 - `controller` (`ipa-controller`): Kopf operator that reconciles `IntelligentPodAutoscaler` CRs and scales target deployments.
 - `backend` (FastAPI): Cluster observability/control API (`/api/predictions`, `/api/k8s/status`, `/api/logs`, Grafana health).
 - `frontend` (React/Vite): IPA Control Portal UI (Dashboard, Kubernetes status, logs, Grafana embed).
-- `kube-prometheus` (optional but recommended): Prometheus/Grafana monitoring stack.
+- `kube-prometheus` (optional but recommended, installed from upstream): Prometheus/Grafana monitoring stack.
 
 ## IPA Control Portal
 
@@ -36,11 +36,12 @@ Pages in the frontend:
 ### 1) (Recommended) Deploy Monitoring First
 
 ```bash
-cd kube-prometheus
-./build.sh
+git clone --depth 1 https://github.com/prometheus-operator/kube-prometheus.git ../kube-prometheus
+cd ../kube-prometheus
 kubectl apply --server-side -f manifests/setup
+kubectl wait --for condition=Established --all CustomResourceDefinition --namespace=monitoring --timeout=120s
 kubectl apply -f manifests/
-cd ..
+cd -
 ```
 
 ### 2) Run the Platform Bootstrap
