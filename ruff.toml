@@ -1,0 +1,9 @@
+# Lint only the code that is tested and maintained in CI today.
+# Other services (backend, predictor, llm) are added as they get tests.
+line-length = 110
+target-version = "py311"
+extend-include = []
+src = ["controller", "tests"]
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP"]

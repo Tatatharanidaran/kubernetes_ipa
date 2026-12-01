@@ -10,7 +10,7 @@ Every POLL_INTERVAL seconds, for each IPA resource:
 """
 
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import kopf
 import requests
@@ -70,7 +70,7 @@ def _explain(prediction: float, current: int, decision: Decision, target: str, l
 )
 def reconcile(spec, status, namespace, patch, logger, **_):
     target = spec["targetRef"]["name"]
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     scale = apps_api.read_namespaced_deployment_scale(target, namespace)
     current = scale.spec.replicas or 0

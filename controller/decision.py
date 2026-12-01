@@ -49,9 +49,11 @@ def decide(
     # Replica count outside the allowed range (for example minReplicas was raised):
     # correct it first, without waiting for a prediction and without the cooldown.
     if current < min_replicas:
-        return Decision(SCALE_UP, min_replicas, f"Scaling up: {current} replicas is below minReplicas={min_replicas}.")
+        reason = f"Scaling up: {current} replicas is below minReplicas={min_replicas}."
+        return Decision(SCALE_UP, min_replicas, reason)
     if current > max_replicas:
-        return Decision(SCALE_DOWN, max_replicas, f"Scaling down: {current} replicas is above maxReplicas={max_replicas}.")
+        reason = f"Scaling down: {current} replicas is above maxReplicas={max_replicas}."
+        return Decision(SCALE_DOWN, max_replicas, reason)
 
     # Scale-down threshold uses the capacity of the replica count we would move TO.
     # (The original used `current - step` without the min_replicas floor, so with

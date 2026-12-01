@@ -1,0 +1,8 @@
+# Reviewed exceptions for the Trivy scan. Every entry needs a reason and a review date.
+# Do not add blanket ignores.
+
+# setuptools 70.3.0 comes from a layer of the python:3.11-slim BASE image. The controller
+# Dockerfile upgrades setuptools (final filesystem has 84.2.1; verified with find/grep),
+# but Trivy still reports the superseded copy from the earlier layer. The controller also
+# never imports setuptools at runtime. Re-check on 2027-02-01 or when the base image is bumped.
+CVE-2025-47273
