@@ -1,0 +1,5 @@
+# Keep LF line endings everywhere: CRLF breaks shell scripts and Dockerfiles on Linux.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.odt binary

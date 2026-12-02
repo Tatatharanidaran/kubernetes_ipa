@@ -1,20 +1,66 @@
-import math
-import requests
+"""IPA controller: reconciles IntelligentPodAutoscaler resources.
+
+Every POLL_INTERVAL seconds, for each IPA resource:
+  1. read the target's current replica count,
+  2. ask the predictor for the expected load,
+  3. decide (pure logic in decision.py),
+  4. scale through the Deployment's scale subresource,
+  5. record the outcome in the resource's .status (this also stores the
+     scale-down cooldown, so it survives controller restarts).
+"""
+
+import os
+from datetime import UTC, datetime
+
 import kopf
+import requests
 from kubernetes import client, config
-from datetime import datetime, timedelta
 
-PREDICTOR_URL = "http://predictor.default.svc:8000/predict"
-LLM_URL = "http://llm-decision-service.default.svc:5000/decide"
+from decision import SCALE_DOWN, Decision, decide
 
-POLL_INTERVAL = 30
+PREDICTOR_URL = os.getenv("IPA_PREDICTOR_URL", "http://predictor.default.svc:8000/predict")
+LLM_URL = os.getenv("IPA_LLM_URL", "http://llm-decision-service.default.svc:5000/decide")
+LLM_ENABLED = os.getenv("IPA_LLM_ENABLED", "true").lower() == "true"
+
+POLL_INTERVAL = int(os.getenv("IPA_POLL_INTERVAL_SECONDS", "30"))
 PREDICTOR_TIMEOUT = (3, 20)
 LLM_TIMEOUT = (3, 15)
 
 config.load_incluster_config()
 apps_api = client.AppsV1Api()
 
-LAST_SCALE_DOWN = {}
+
+def _parse_time(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _explain(prediction: float, current: int, decision: Decision, target: str, logger) -> str:
+    """Optional human-readable note from the LLM service. Never affects the decision."""
+    if not LLM_ENABLED:
+        return decision.reason
+    try:
+        resp = requests.post(
+            LLM_URL,
+            json={
+                "action": decision.action,
+                "prediction": prediction,
+                "current": current,
+                "desired": decision.desired,
+            },
+            timeout=LLM_TIMEOUT,
+        )
+        resp.raise_for_status()
+        note = resp.json().get("reason")
+        return f"{decision.reason} | LLM note: {note}" if note else decision.reason
+    except Exception as e:  # noqa: BLE001 - the LLM is optional, never critical
+        logger.warning(f"[{target}] LLM unavailable: {e}")
+        return decision.reason
+
 
 @kopf.timer(
     group="autoscaling.example.com",
@@ -22,21 +68,12 @@ LAST_SCALE_DOWN = {}
     plural="intelligentpodautoscalers",
     interval=POLL_INTERVAL,
 )
-def reconcile(spec, namespace, logger, **_):
-    if not hasattr(reconcile, "_last_state"):
-        reconcile._last_state = {}
-
+def reconcile(spec, status, namespace, patch, logger, **_):
     target = spec["targetRef"]["name"]
+    now = datetime.now(UTC)
 
-    dep = apps_api.read_namespaced_deployment(target, namespace)
-    current = dep.spec.replicas
-
-    min_r = spec.get("minReplicas", 1)
-    max_r = spec.get("maxReplicas", 20)
-    target_per_pod = spec["targetPerPod"]
-    cooldown = spec.get("cooldownSeconds", 120)
-
-    now = datetime.utcnow()
+    scale = apps_api.read_namespaced_deployment_scale(target, namespace)
+    current = scale.spec.replicas or 0
 
     # ------------------ Prediction ------------------
     try:
@@ -51,132 +88,43 @@ def reconcile(spec, namespace, logger, **_):
         )
         r.raise_for_status()
         prediction = max(0.0, float(r.json()["prediction"]))
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         logger.error(f"[{target}] Predictor failed: {e}")
-        return
+        return  # keep the current replica count; never scale on missing data
 
-    # --- SMART AUTOSCALER FIX START ---
-    # ------------------ Threshold + hysteresis decision ------------------
-    scale_step = max(1, int(spec.get("scaleStep", 1)))
-    hysteresis_buffer = max(0.0, float(spec.get("hysteresisBuffer", 5)))
-
-    high_threshold = float(current * target_per_pod)
-    low_threshold = float(max(0, current - scale_step) * target_per_pod)
-    upper_scale_threshold = high_threshold + hysteresis_buffer
-    lower_scale_threshold = max(0.0, low_threshold - hysteresis_buffer)
-
-    action = "stable"
-    desired = current
-
-    if prediction > upper_scale_threshold:
-        action = "scale_up"
-        desired = min(current + scale_step, max_r)
-    elif prediction < lower_scale_threshold:
-        action = "scale_down"
-        desired = max(current - scale_step, min_r)
-
-    # If already at limits, avoid misleading scale action.
-    if desired == current:
-        action = "stable"
-    # --- SMART AUTOSCALER FIX END ---
-
-    # ------------------ Cooldown (scale-down only) ------------------
-    last_down = LAST_SCALE_DOWN.get(target)
-    if action == "scale_down" and last_down:
-        if now - last_down < timedelta(seconds=cooldown):
-            desired = current
-            action = "stable"
-
-    # --- SMART AUTOSCALER FIX START ---
-    if action == "scale_up":
-        reason = (
-            f"Scaling up: prediction {prediction:.2f} > upper threshold "
-            f"{upper_scale_threshold:.2f}."
-        )
-    elif action == "scale_down":
-        reason = (
-            f"Scaling down: prediction {prediction:.2f} < lower threshold "
-            f"{lower_scale_threshold:.2f}."
-        )
-    else:
-        reason = (
-            f"Stable: prediction {prediction:.2f} within hysteresis band "
-            f"[{lower_scale_threshold:.2f}, {upper_scale_threshold:.2f}] "
-            f"or bounded by replica limits."
-        )
+    # ------------------ Decision (pure, unit-tested) ------------------
+    last_scale_down = _parse_time(status.get("lastScaleDownTime"))
+    decision = decide(
+        prediction=prediction,
+        current=current,
+        target_per_pod=spec["targetPerPod"],
+        min_replicas=spec.get("minReplicas", 1),
+        max_replicas=spec.get("maxReplicas", 20),
+        scale_step=spec.get("scaleStep", 1),
+        hysteresis=spec.get("hysteresisBuffer", 5),
+        cooldown_seconds=spec.get("cooldownSeconds", 120),
+        last_scale_down=last_scale_down,
+        now=now,
+    )
+    reason = _explain(prediction, current, decision, target, logger)
 
     logger.info(
-        f"[DEBUG] prediction={prediction:.2f} current={current} desired={desired} decision={action}"
+        f"[{target}] action={decision.action} prediction={prediction:.2f} "
+        f"current={current} desired={decision.desired} reason={reason}"
     )
-    # --- SMART AUTOSCALER FIX END ---
 
-    # ------------------ Ask LLM for explanation ONLY ------------------
-    try:
-        llm_resp = requests.post(
-            LLM_URL,
-            json={
-                "action": action,
-                "prediction": prediction,
-                "current": current,
-                "desired": desired,
-            },
-            timeout=LLM_TIMEOUT,
+    # ------------------ Apply through the scale subresource ------------------
+    if decision.desired != current:
+        apps_api.patch_namespaced_deployment_scale(
+            target, namespace, {"spec": {"replicas": decision.desired}}
         )
-        llm_resp.raise_for_status()
-        llm_reason = llm_resp.json().get("reason")
-        if llm_reason:
-            reason = f"{reason} | LLM note: {llm_reason}"
-    except Exception as e:
-        logger.warning(f"[{target}] LLM unavailable: {e}")
-        # LLM is optional, NEVER critical
+        logger.info(f"[{target}] Scaled {current} -> {decision.desired}")
+        if decision.action == SCALE_DOWN:
+            patch.status["lastScaleDownTime"] = now.isoformat()
 
-    # ------------------ Log (reduce stable-no-change noise) ------------------
-    last_state = reconcile._last_state.get(target, {"action": None, "replicas": None})
-    should_log = True
-
-    if action == "stable" and desired == current:
-        if last_state["action"] == action and last_state["replicas"] == desired:
-            should_log = False
-
-    # Always log critical scaling decisions with full reasoning.
-    if action in ("scale_up", "scale_down"):
-        should_log = True
-
-    if should_log:
-        logger.info(
-            f"[{target}] action={action} "
-            f"prediction={prediction:.2f} "
-            f"current={current} desired={desired} "
-            f"reason={reason}"
-        )
-
-    # ------------------ Apply scaling ------------------
-    if desired != current:
-        dep.spec.replicas = desired
-        patched = False
-
-        for attempt in range(3):
-            try:
-                apps_api.patch_namespaced_deployment(target, namespace, dep)
-                patched = True
-                break
-            except client.rest.ApiException as e:
-                if e.status == 409:
-                    logger.warning(
-                        f"[{target}] Deployment modified concurrently, retrying with latest version..."
-                    )
-                    dep = apps_api.read_namespaced_deployment(target, namespace)
-                    dep.spec.replicas = desired
-                    continue
-                raise
-
-        if not patched:
-            logger.error(f"[{target}] Failed to patch deployment after retries.")
-            return
-
-        if desired < current:
-            LAST_SCALE_DOWN[target] = now
-
-        logger.info(f"[{target}] Scaled {current} → {desired}")
-
-    reconcile._last_state[target] = {"action": action, "replicas": desired}
+    # ------------------ Record state in .status ------------------
+    patch.status["currentReplicas"] = current
+    patch.status["desiredReplicas"] = decision.desired
+    patch.status["lastPrediction"] = round(prediction, 2)
+    patch.status["lastAction"] = decision.action
+    patch.status["lastReason"] = reason

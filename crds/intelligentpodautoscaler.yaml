@@ -15,6 +15,28 @@ spec:
     - name: v1
       served: true
       storage: true
+      # Controller state (cooldown, last decision) lives in .status, so it survives restarts.
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Target
+          type: string
+          jsonPath: .spec.targetRef.name
+        - name: Current
+          type: integer
+          jsonPath: .status.currentReplicas
+        - name: Desired
+          type: integer
+          jsonPath: .status.desiredReplicas
+        - name: Prediction
+          type: number
+          jsonPath: .status.lastPrediction
+        - name: Action
+          type: string
+          jsonPath: .status.lastAction
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
       schema:
         openAPIV3Schema:
           type: object
@@ -88,95 +110,39 @@ spec:
                   type: integer
                   minimum: 0
                   default: 120
-                  description: Cooldown period between scaling actions (seconds)
-apiVersion: apiextensions.k8s.io/v1
-kind: CustomResourceDefinition
-metadata:
-  name: intelligentpodautoscalers.autoscaling.example.com
-spec:
-  group: autoscaling.example.com
-  scope: Namespaced
-  names:
-    plural: intelligentpodautoscalers
-    singular: intelligentpodautoscaler
-    kind: IntelligentPodAutoscaler
-    shortNames:
-      - ipa
-  versions:
-    - name: v1
-      served: true
-      storage: true
-      schema:
-        openAPIV3Schema:
-          type: object
-          required:
-            - spec
-          properties:
-            spec:
-              type: object
-              required:
-                - targetRef
-                - targetPerPod
-              properties:
+                  description: Minimum time between scale-down actions (seconds)
 
-                targetRef:
-                  type: object
-                  required:
-                    - apiVersion
-                    - kind
-                    - name
-                  properties:
-                    apiVersion:
-                      type: string
-                      description: API version of the target resource (e.g. apps/v1)
-                    kind:
-                      type: string
-                      enum:
-                        - Deployment
-                      description: Only Deployment is supported
-                    name:
-                      type: string
-                      description: Name of the target Deployment
-
-                metric:
-                  type: string
-                  description: |
-                    PromQL expression returning a SINGLE aggregated time series.
-                    Example:
-                      sum(rate(http_requests_total{route="/"}[1m]))
-                  default: sum(rate(http_requests_total{route="/"}[1m]))
-
-                targetPerPod:
-                  type: integer
-                  minimum: 1
-                  description: Desired load per pod (requests/sec)
-
-                lookbackSeconds:
-                  type: integer
-                  minimum: 60
-                  default: 1800
-                  description: Historical window used for prediction (seconds)
-
-                horizonSeconds:
-                  type: integer
-                  minimum: 30
-                  default: 300
-                  description: How far into the future to predict (seconds)
-
-                minReplicas:
+                scaleStep:
                   type: integer
                   minimum: 1
                   default: 1
-                  description: Minimum number of replicas
+                  description: Replicas added or removed per scaling action
 
-                maxReplicas:
-                  type: integer
-                  minimum: 1
-                  default: 20
-                  description: Maximum number of replicas
-
-                cooldownSeconds:
-                  type: integer
+                hysteresisBuffer:
+                  type: number
                   minimum: 0
-                  default: 120
-                  description: Cooldown period between scaling actions (seconds)
+                  default: 5
+                  description: |
+                    Extra requests/sec of margin around each threshold before scaling.
+                    Prevents flapping when the prediction hovers near a boundary.
+
+            status:
+              type: object
+              description: Written by the controller. Do not edit by hand.
+              x-kubernetes-preserve-unknown-fields: true
+              properties:
+                currentReplicas:
+                  type: integer
+                desiredReplicas:
+                  type: integer
+                lastPrediction:
+                  type: number
+                lastAction:
+                  type: string
+                  description: scale_up, scale_down or stable
+                lastReason:
+                  type: string
+                lastScaleDownTime:
+                  type: string
+                  format: date-time
+                  description: Used to enforce the scale-down cooldown across controller restarts
